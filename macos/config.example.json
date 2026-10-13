@@ -23,7 +23,7 @@
     "opencode": {
       "cli": "opencode",
       "desktop": "/Applications/OpenCode.app/Contents/MacOS/OpenCode",
-      "comment": "CLI binary name on PATH; desktop = Electron app in /Applications"
+      "comment": "CLI binary on PATH; desktop = Electron app. OpenCode 2.0 采用 client-service 架构，启动器会自动联动回收后台 serve 进程保证代理环境变量即时生效"
     },
     "antigravity": {
       "cli": "agy",

@@ -224,6 +224,13 @@ kill_main()  {
       pkill -f "$app_bundle/" >/dev/null 2>&1 || true
     fi
   fi
+  # OpenCode 2.0 专属优化：停止并回收后台驻留的 opencode serve --service 进程，确保新代理环境变量生效
+  if [[ "$APP" == "opencode" ]]; then
+    if command -v opencode >/dev/null 2>&1; then
+      opencode service stop >/dev/null 2>&1 || true
+    fi
+    pkill -f "opencode.*serve --service" >/dev/null 2>&1 || true
+  fi
 }
 
 # 单实例锁：无论模式如何，只要旧实例还在，就先退出再拉起，否则二次启动会把
@@ -244,7 +251,15 @@ kill_old_instance() {
         local app_bundle="${desktop%/Contents/*}"
         [[ -d "$app_bundle" && "$app_bundle" != "/" ]] && pkill -9 -f "$app_bundle/" >/dev/null 2>&1 || true
       fi
+      if [[ "$APP" == "opencode" ]]; then
+        pkill -9 -f "opencode.*serve --service" >/dev/null 2>&1 || true
+      fi
       sleep 1
+    fi
+  else
+    # 即使界面主窗口未运行，若为 OpenCode，也确保清理残留的无代理/旧代理后台服务
+    if [[ "$APP" == "opencode" ]]; then
+      pkill -f "opencode.*serve --service" >/dev/null 2>&1 || true
     fi
   fi
 }
