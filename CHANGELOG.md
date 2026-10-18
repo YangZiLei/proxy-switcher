@@ -21,7 +21,8 @@
   - **无限 Loading 根因修复**：
     1. Gemini 原生二进制内的 libcurl（`curl_api.cc`）在未显式传代理时硬编码了 `curl_easy_setopt(curl, CURLOPT_NOPROXY, "*")`，导致其 OAuth 访问令牌刷新（`https://www.googleapis.com/oauth2/token`）强制直连并在超时 3000ms 后报 `Remapped curl code 28 to 86`，致使客户端永驻加载转圈；通过热补丁置空该硬编码并重签名，彻底恢复其代理能力；
     2. 检测并修正 macOS Wi-Fi 代理绕过列表中的 `172.2*` 误配置（该通配符会错误命中 Google 拥有的 `172.217.*` 节点段导致直连超时），并自动关闭 WPAD PAC 自动探测避免 CFNetwork `-1003` 故障；
-    3. 为 Gemini 智能提供 SOCKS5 本地 DNS 解析协议（`socks5://${host}:${port}`），将令牌握手耗时从 >5s 降至 ~0.4s，远低于 Gemini 内部 3s 超时门槛，同时注入 `GRPC_PROXY` 保障全协议链通畅；
+    3. 为 Gemini 智能提供 SOCKS5 本地 DNS 解析协议，将令牌握手耗时降至 ~0.4s，远低于 Gemini 内部 3s 超时门槛，同时注入 `GRPC_PROXY` 保障全协议链通畅；
+       **仅在端点确实应答 SOCKS5 时才用**（`_psw_socks5_reachable` 发 SOCKS5 握手探测）：先试已解析端点的同端口（Clash `mixed-port`），再试同主机的系统 SOCKS 端口（Clash HTTP 33210 / SOCKS 33211 分端口场景），都不行则退回原 HTTP 代理。此前无条件把 HTTP 端口改写成 `socks5://host:port`，在分端口代理上会把所有请求指向一个不会说 SOCKS5 的监听端口，子进程连接挂死、libcurl 超时（`Remapped curl code 28 to 86`）、`Failed to refresh access token`，表现为窗口打开后无限 Loading；
     4. 启动器内置 `_psw_patch_gemini_if_needed` 具备自愈能力，即使 Gemini 版本更新亦可无感自动修复。
   - macOS 生成 `~/Applications/Gemini 代理启动.command` 启动器及 `profile.zsh` 中的 `gemini-proxy` 命令；
   - 主菜单 `switcher.sh` 增加 Gemini 状态显示、`[3]` 模式轮转（自动 / 强制代理 / 强制直连）与 `[4]` 桌面端快捷启动；

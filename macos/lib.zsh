@@ -139,6 +139,26 @@ except Exception:
 PY
 }
 
+# True only when host:port actually answers a SOCKS5 no-auth greeting.
+# Clash "mixed-port" listeners speak both HTTP and SOCKS; setups with separate
+# ports (HTTP 33210 / SOCKS 33211) do not — pointing Gemini at the HTTP port as
+# socks5:// makes every request stall until libcurl times out (code 28 -> 86).
+_psw_socks5_reachable() {   # $1=host:port
+  python3 - "$1" <<'PY' >/dev/null 2>&1
+import socket, sys
+host, _, port = sys.argv[1].rpartition(":")
+if not host or not port:
+    sys.exit(1)
+try:
+    s = socket.create_connection((host, int(port)), timeout=0.25)
+    s.settimeout(0.6)
+    s.sendall(b"\x05\x01\x00")          # SOCKS5 greeting (no auth)
+    sys.exit(0 if s.recv(2)[:1] == b"\x05" else 1)
+except Exception:
+    sys.exit(1)
+PY
+}
+
 # OS-level (system) proxy, e.g. set by Clash "系统代理" / Surge / FastLink.
 # Prints http://host:port or nothing when disabled.
 _psw_system_proxy() {
@@ -153,6 +173,22 @@ for proto in ('HTTPS', 'HTTP'):
     if d.get(proto + 'Enable') == '1' and d.get(proto + 'Proxy') and d.get(proto + 'Port'):
         print('http://%s:%s' % (d[proto + 'Proxy'], d[proto + 'Port']))
         break
+" 2>/dev/null
+}
+
+# OS-level (system) SOCKS proxy. Clash/Surge expose HTTP and SOCKS on different
+# ports, so this is what actually speaks SOCKS5 when the HTTP port does not.
+# Prints socks5://host:port or nothing when disabled.
+_psw_system_socks_proxy() {
+  [[ "$(uname)" == "Darwin" ]] || return 0
+  scutil --proxy 2>/dev/null | python3 -c "
+import re, sys
+d = {}
+for line in sys.stdin:
+    m = re.match(r'\s*(\w+)\s*:\s*(.+?)\s*$', line)
+    if m: d[m.group(1)] = m.group(2)
+if d.get('SOCKSEnable') == '1' and d.get('SOCKSProxy') and d.get('SOCKSPort'):
+    print('socks5://%s:%s' % (d['SOCKSProxy'], d['SOCKSPort']))
 " 2>/dev/null
 }
 
@@ -371,6 +407,31 @@ _psw_decide_injection() {
   return 0
 }
 
+# Gemini 专有：把已探测到的可用代理转成 SOCKS5 URL（本地 DNS，令牌握手 ~0.4s，
+# 远低于 Gemini 内部 3s 超时）。只有当端点真的会说 SOCKS5 时才用，否则退回原
+# HTTP 代理 —— 否则（Clash HTTP 33210 / SOCKS 33211 分端口时）注入
+# socks5://127.0.0.1:33210 会让所有请求挂死，表现为窗口打开后无限 Loading。
+# 选择顺序：已解析端点自身(Clash mixed-port) -> 同主机的系统 SOCKS 端点 -> 原样。
+_psw_gemini_proxy_url() {   # $1=已解析的代理 URL -> 打印应注入的 URL
+  local url="$1" host_port host socks
+  case "$url" in
+    socks5://*|socks5h://*) print -r -- "$url"; return 0 ;;
+  esac
+  host_port="${url#*://}"
+  host_port="${host_port%%/*}"
+  host="${host_port%%:*}"
+  if [[ -n "$host_port" ]] && _psw_socks5_reachable "$host_port"; then
+    print -r -- "socks5://$host_port"
+    return 0
+  fi
+  socks="$(_psw_system_socks_proxy)"
+  if [[ -n "$socks" && "${socks#*://}" == "$host:"* ]] && _psw_socks5_reachable "${socks#*://}"; then
+    print -r -- "$socks"
+    return 0
+  fi
+  print -r -- "$url"
+}
+
 # Gemini.app 专有自愈与环境适配:
 # 1) Gemini 内置的 libcurl (curl_api.cc) 在 proxy_config 为空时硬编码了
 #    curl_easy_setopt(curl, CURLOPT_NOPROXY, "*")，导致其 OAuth token 刷新
@@ -433,11 +494,11 @@ _psw_run_with_marker() {
   if _psw_decide_injection "$app"; then
     print -u2 "[proxy-switcher] ${_PSW_DECISION_MODE}: 走代理 $_PSW_DECISION_URL (来源: $_PSW_DECISION_SRC)"
     if [[ "$app" == "gemini" ]]; then
-      local host_port="${_PSW_DECISION_URL#*://}"
-      local socks_url="socks5://${host_port}"
+      local pxy
+      pxy="$(_psw_gemini_proxy_url "$_PSW_DECISION_URL")"
       # shellcheck disable=SC2097,SC2098 # 有意同时注入大小写代理变量与 NO_PROXY/no_proxy
-      HTTPS_PROXY="$socks_url" HTTP_PROXY="$socks_url" ALL_PROXY="$socks_url" \
-      https_proxy="$socks_url" http_proxy="$socks_url" all_proxy="$socks_url" \
+      HTTPS_PROXY="$pxy" HTTP_PROXY="$pxy" ALL_PROXY="$pxy" \
+      https_proxy="$pxy" http_proxy="$pxy" all_proxy="$pxy" \
       GRPC_PROXY="$_PSW_DECISION_URL" grpc_proxy="$_PSW_DECISION_URL" \
       NO_PROXY="$np" no_proxy="$np" \
         "$@"
@@ -467,10 +528,10 @@ _psw_prepare_desktop_env() {
   unset HTTPS_PROXY HTTP_PROXY ALL_PROXY https_proxy http_proxy all_proxy NO_PROXY no_proxy GRPC_PROXY grpc_proxy
   if _psw_decide_injection "$app"; then
     if [[ "$app" == "gemini" ]]; then
-      local host_port="${_PSW_DECISION_URL#*://}"
-      local socks_url="socks5://${host_port}"
-      export HTTPS_PROXY="$socks_url" HTTP_PROXY="$socks_url" ALL_PROXY="$socks_url"
-      export https_proxy="$socks_url" http_proxy="$socks_url" all_proxy="$socks_url"
+      local pxy
+      pxy="$(_psw_gemini_proxy_url "$_PSW_DECISION_URL")"
+      export HTTPS_PROXY="$pxy" HTTP_PROXY="$pxy" ALL_PROXY="$pxy"
+      export https_proxy="$pxy" http_proxy="$pxy" all_proxy="$pxy"
       export GRPC_PROXY="$_PSW_DECISION_URL" grpc_proxy="$_PSW_DECISION_URL"
     else
       export HTTPS_PROXY="$_PSW_DECISION_URL" HTTP_PROXY="$_PSW_DECISION_URL" ALL_PROXY="$_PSW_DECISION_URL"
