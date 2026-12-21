@@ -139,57 +139,20 @@ except Exception:
 PY
 }
 
-# True only when host:port actually answers a SOCKS5 no-auth greeting.
-# Clash "mixed-port" listeners speak both HTTP and SOCKS; setups with separate
-# ports (HTTP 33210 / SOCKS 33211) do not — pointing Gemini at the HTTP port as
-# socks5:// makes every request stall until libcurl times out (code 28 -> 86).
-_psw_socks5_reachable() {   # $1=host:port
-  python3 - "$1" <<'PY' >/dev/null 2>&1
-import socket, sys
-host, _, port = sys.argv[1].rpartition(":")
-if not host or not port:
-    sys.exit(1)
-try:
-    s = socket.create_connection((host, int(port)), timeout=0.25)
-    s.settimeout(0.6)
-    s.sendall(b"\x05\x01\x00")          # SOCKS5 greeting (no auth)
-    sys.exit(0 if s.recv(2)[:1] == b"\x05" else 1)
-except Exception:
-    sys.exit(1)
-PY
-}
-
-# OS-level (system) proxy, e.g. set by Clash "系统代理" / Surge / FastLink.
-# Prints http://host:port or nothing when disabled.
-_psw_system_proxy() {
+# True when macOS has any system proxy enabled (HTTP/HTTPS/SOCKS). Gemini's
+# native layer (EnableProxyResolver) follows the OS system proxy only — it
+# ignores the proxy env vars we inject — so the launcher warns when this is
+# false.
+_psw_system_proxy_present() {
   [[ "$(uname)" == "Darwin" ]] || return 0
-  scutil --proxy 2>/dev/null | python3 -c "
-import re, sys
-d = {}
-for line in sys.stdin:
-    m = re.match(r'\s*(\w+)\s*:\s*(.+?)\s*$', line)
-    if m: d[m.group(1)] = m.group(2)
-for proto in ('HTTPS', 'HTTP'):
-    if d.get(proto + 'Enable') == '1' and d.get(proto + 'Proxy') and d.get(proto + 'Port'):
-        print('http://%s:%s' % (d[proto + 'Proxy'], d[proto + 'Port']))
-        break
-" 2>/dev/null
-}
-
-# OS-level (system) SOCKS proxy. Clash/Surge expose HTTP and SOCKS on different
-# ports, so this is what actually speaks SOCKS5 when the HTTP port does not.
-# Prints socks5://host:port or nothing when disabled.
-_psw_system_socks_proxy() {
-  [[ "$(uname)" == "Darwin" ]] || return 0
-  scutil --proxy 2>/dev/null | python3 -c "
-import re, sys
-d = {}
-for line in sys.stdin:
-    m = re.match(r'\s*(\w+)\s*:\s*(.+?)\s*$', line)
-    if m: d[m.group(1)] = m.group(2)
-if d.get('SOCKSEnable') == '1' and d.get('SOCKSProxy') and d.get('SOCKSPort'):
-    print('socks5://%s:%s' % (d['SOCKSProxy'], d['SOCKSPort']))
-" 2>/dev/null
+  scutil --proxy 2>/dev/null | awk '
+    { v[$1] = $3 }
+    END {
+      if (v["HTTPSEnable"] == 1 && v["HTTPSProxy"] != "" && v["HTTPSPort"] != "") exit 0
+      if (v["HTTPEnable"] == 1 && v["HTTPProxy"] != "" && v["HTTPPort"] != "") exit 0
+      if (v["SOCKSEnable"] == 1 && v["SOCKSProxy"] != "" && v["SOCKSPort"] != "") exit 0
+      exit 1
+    }'
 }
 
 _psw_auto_detect_enabled() {
@@ -199,52 +162,91 @@ _psw_auto_detect_enabled() {
   [[ "$v" != "false" ]]
 }
 
-# Ordered, de-duplicated candidates, one "url|source" per line.
-_psw_candidate_urls() {
-  python3 - "$PROXY_SWITCHER_CONFIG" <<'PY'
-import json, sys
+# Ordered, URL-deduplicated candidates (config url -> macOS system proxy ->
+# config candidates -> config candidate_ports -> common local ports), probed
+# for a real HTTP CONNECT 2xx reply. One python3 call covers generation and
+# probing: previously candidate generation spawned two python3 processes per
+# call plus one per candidate probe, and duplicates by source were probed twice.
+#   $1=first -> print first reachable "url|source", exit 0/1
+#   $1=all   -> print every reachable "url|source" (exit 0 even if none)
+_psw_probe_candidates() {
+  python3 - "$1" "$PROXY_SWITCHER_CONFIG" "$_PSW_DEFAULT_PORTS" <<'PY'
+import json, re, socket, subprocess, sys, urllib.parse
+
+mode, cfg_path, default_ports = sys.argv[1], sys.argv[2], sys.argv[3]
 try:
-    cfg = json.load(open(sys.argv[1]))
+    with open(cfg_path, encoding="utf-8") as f:
+        cfg = json.load(f)
+    if not isinstance(cfg, dict):
+        cfg = {}
 except Exception:
     cfg = {}
-seen = set()
+px = cfg.get("proxy") if isinstance(cfg.get("proxy"), dict) else {}
+
+def system_proxy():
+    if sys.platform != "darwin":
+        return ""
+    try:
+        out = subprocess.run(["/usr/sbin/scutil", "--proxy"], capture_output=True,
+                             text=True, timeout=2).stdout
+    except Exception:
+        return ""
+    d = {}
+    for line in out.splitlines():
+        k, sep, v = line.partition(":")
+        if sep:
+            d[k.strip()] = v.strip()
+    for proto in ("HTTPS", "HTTP"):
+        if d.get(proto + "Enable") == "1" and d.get(proto + "Proxy") and d.get(proto + "Port"):
+            return "http://%s:%s" % (d[proto + "Proxy"], d[proto + "Port"])
+    return ""
+
+candidates, seen = [], set()
 def add(url, src):
-    if isinstance(url, str):
-        url = url.strip()
+    if not isinstance(url, str):
+        return
+    url = url.strip()
     if not url or url in seen:
         return
     seen.add(url)
-    print("%s|%s" % (url, src))
-px = cfg.get("proxy", {}) if isinstance(cfg.get("proxy", {}), dict) else {}
+    candidates.append((url, src))
+
 add(px.get("url", ""), "config")
-PY
-  local sys
-  sys="$(_psw_system_proxy)"
-  [[ -n "$sys" ]] && print -r -- "$sys|system"
-  python3 - "$PROXY_SWITCHER_CONFIG" "$_PSW_DEFAULT_PORTS" <<'PY'
-import json, sys
-try:
-    cfg = json.load(open(sys.argv[1]))
-except Exception:
-    cfg = {}
-seen = set()
-def add(url, src):
-    if isinstance(url, str):
-        url = url.strip()
-    if not url or url in seen:
-        return
-    seen.add(url)
-    print("%s|%s" % (url, src))
-px = cfg.get("proxy", {}) if isinstance(cfg.get("proxy", {}), dict) else {}
-for c in px.get("candidates", []) or []:
+add(system_proxy(), "system")
+for c in px.get("candidates") or []:
     add(c, "config-candidates")
-for p in px.get("candidate_ports", []) or []:
+for p in px.get("candidate_ports") or []:
     try:
         add("http://127.0.0.1:%d" % int(p), "config-ports")
     except (TypeError, ValueError):
         pass
-for p in sys.argv[2].split():
+for p in default_ports.split():
     add("http://127.0.0.1:%s" % p, "probe")
+
+def reachable(url):
+    u = urllib.parse.urlparse(url)
+    host, port = u.hostname, u.port
+    if not host or not port:
+        return False
+    try:
+        s = socket.create_connection((host, port), timeout=0.25)
+        s.settimeout(0.6)
+        s.sendall(b"CONNECT example.com:443 HTTP/1.0\r\nHost: example.com:443\r\n\r\n")
+        data = s.recv(64)
+        s.close()
+        return bool(re.match(rb"^HTTP/\d(\.\d)?\s+2\d\d", data.split(b"\r\n", 1)[0]))
+    except Exception:
+        return False
+
+found = False
+for url, src in candidates:
+    if reachable(url):
+        print("%s|%s" % (url, src))
+        found = True
+        if mode == "first":
+            break
+if mode == "first" and not found:
+    sys.exit(1)
 PY
 }
 
@@ -252,7 +254,7 @@ PY
 # nothing answers. Unlike _psw_resolve_proxy this never falls back, so callers
 # can distinguish "proxy alive" from "direct only" (auto mode needs that).
 _psw_resolve_alive() {
-  local line url src
+  local line url
   if ! _psw_auto_detect_enabled; then
     url="$(_psw_config_get "$PROXY_SWITCHER_CONFIG" "proxy.url")"
     if [[ -n "$url" ]] && _psw_url_reachable "$url"; then
@@ -262,15 +264,10 @@ _psw_resolve_alive() {
     fi
     return 1
   fi
-  while IFS= read -r line; do
-    url="${line%%|*}"; src="${line##*|}"
-    if [[ -n "$url" ]] && _psw_url_reachable "$url"; then
-      _PSW_PROXY_SOURCE="$src"
-      print -r -- "$url|$src"
-      return 0
-    fi
-  done < <(_psw_candidate_urls | awk -F'|' '!seen[$0]++')
-  return 1
+  line="$(_psw_probe_candidates first)" || return 1
+  [[ -n "$line" ]] || return 1
+  _PSW_PROXY_SOURCE="${line##*|}"
+  print -r -- "$line"
 }
 
 # Resolve the URL to inject: first reachable candidate. Prints "url|source".
@@ -288,13 +285,7 @@ _psw_resolve_proxy() {
 
 # All reachable candidates, one "url|source" per line (picker menu).
 _psw_available_proxies() {
-  local url src line
-  while IFS= read -r line; do
-    url="${line%%|*}"; src="${line##*|}"
-    if [[ -n "$url" ]] && _psw_url_reachable "$url"; then
-      print -r -- "$url|$src"
-    fi
-  done < <(_psw_candidate_urls | awk -F'|' '!seen[$0]++')
+  _psw_probe_candidates all
 }
 
 # Effective URL for an app: marker-pinned URL while it answers, else resolve
@@ -407,67 +398,90 @@ _psw_decide_injection() {
   return 0
 }
 
-# Gemini 专有：把已探测到的可用代理转成 SOCKS5 URL（本地 DNS，令牌握手 ~0.4s，
-# 远低于 Gemini 内部 3s 超时）。只有当端点真的会说 SOCKS5 时才用，否则退回原
-# HTTP 代理 —— 否则（Clash HTTP 33210 / SOCKS 33211 分端口时）注入
-# socks5://127.0.0.1:33210 会让所有请求挂死，表现为窗口打开后无限 Loading。
-# 选择顺序：已解析端点自身(Clash mixed-port) -> 同主机的系统 SOCKS 端点 -> 原样。
-_psw_gemini_proxy_url() {   # $1=已解析的代理 URL -> 打印应注入的 URL
-  local url="$1" host_port host socks
-  case "$url" in
-    socks5://*|socks5h://*) print -r -- "$url"; return 0 ;;
-  esac
-  host_port="${url#*://}"
-  host_port="${host_port%%/*}"
-  host="${host_port%%:*}"
-  if [[ -n "$host_port" ]] && _psw_socks5_reachable "$host_port"; then
-    print -r -- "socks5://$host_port"
-    return 0
+# Mirror Gemini's proxy mode into its native Proxy Resolver preference.
+# macOS Gemini (same Argo native layer as Windows 1.27+) ignores the proxy env
+# vars we inject until its resolver is initialised; with EnableProxyResolver
+# true the native curl layer follows the macOS system proxy (scutil) instead of
+# forcing CURLOPT_NOPROXY="*" (curl code 28 -> 86, OAuth refresh timeout).
+# Path verified on 1.159:
+#   ~/Library/Application Support/com.google.GeminiMacOS/sys_preferences.json
+# inject -> true, direct/auto-no-proxy -> false; other keys preserved,
+# unchanged values skip the write, corrupt JSON is backed up and rebuilt.
+# Prints a one-line status only when the file changed; returns 1 on failure.
+_psw_gemini_set_proxy_resolver() {   # $1=1|0 (inject|clear)
+  local want="$1" pref out
+  pref="$HOME/Library/Application Support/com.google.GeminiMacOS/sys_preferences.json"
+  if ! out="$(python3 - "$pref" "$want" <<'PY'
+import datetime, json, os, shutil, sys, tempfile
+
+path, want = sys.argv[1], sys.argv[2] == "1"
+obj = None
+if os.path.exists(path):
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            obj = json.load(f)
+        if not isinstance(obj, dict):
+            raise ValueError("not a JSON object")
+    except Exception:
+        obj = None
+        backup = path + ".bak-" + datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+        try:
+            shutil.copy2(path, backup)
+            print("警告: 无法解析 %s，已备份为 %s 并重建" % (path, backup), file=sys.stderr)
+        except Exception as e:
+            print("警告: 无法解析 %s，备份失败(%s)，已重建" % (path, e), file=sys.stderr)
+if obj is None:
+    obj = {}
+cur = obj.get("EnableProxyResolver")
+if isinstance(cur, bool) and cur == want:
+    print("unchanged")
+    sys.exit(0)
+obj["EnableProxyResolver"] = want
+tmp = None
+try:
+    d = os.path.dirname(path)
+    os.makedirs(d, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".sys_preferences.", dir=d)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(obj, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+    os.replace(tmp, path)
+    tmp = None
+except Exception as e:
+    print("无法写入 %s: %s" % (path, e), file=sys.stderr)
+    sys.exit(1)
+finally:
+    if tmp and os.path.exists(tmp):
+        try:
+            os.unlink(tmp)
+        except Exception:
+            pass
+print("changed")
+PY
+  )"; then
+    print -u2 "警告: Gemini Proxy Resolver 配置失败: $pref"
+    return 1
   fi
-  socks="$(_psw_system_socks_proxy)"
-  if [[ -n "$socks" && "${socks#*://}" == "$host:"* ]] && _psw_socks5_reachable "${socks#*://}"; then
-    print -r -- "$socks"
-    return 0
+  if [[ "$out" == "changed" ]]; then
+    if [[ "$want" == "1" ]]; then
+      print -r -- "Gemini 原生层 Proxy Resolver 已开启: $pref"
+    else
+      print -r -- "Gemini 原生层 Proxy Resolver 已关闭: $pref"
+    fi
   fi
-  print -r -- "$url"
+  return 0
 }
 
-# Gemini.app 专有自愈与环境适配:
-# 1) Gemini 内置的 libcurl (curl_api.cc) 在 proxy_config 为空时硬编码了
-#    curl_easy_setopt(curl, CURLOPT_NOPROXY, "*")，导致其 OAuth token 刷新
-#    强制直连并超时 (curl code 28)。将 '*\0' 热补丁为 '\0\0' 可解除该限制。
-# 2) 检查 macOS 代理绕过列表，若包含错误的 '172.2*' 通配符（会导致
-#    Google 的 172.217.* 被绕过直连），自动修正为标准的 172.20.*~172.29.*。
-_psw_patch_gemini_if_needed() {
+# Gemini.app 环境适配: 检查 macOS 系统代理绕过列表，若包含错误的 '172.2*'
+# 通配符（会错误命中 Google 的 172.217.* 节点导致走直连超时），自动修正为
+# 标准的 172.20.*~172.29.*。原生层代理能力改由 sys_preferences.json 的
+# EnableProxyResolver 控制（见 _psw_gemini_set_proxy_resolver），不再修改
+# 已签名的 Gemini.app 二进制。
+_psw_fix_gemini_bypass_if_needed() {
   local bin="$1"
   [[ -f "$bin" ]] || return 0
   [[ "$bin" == *"/Gemini" ]] || return 0
 
-  # 1. 检测并修补二进制中硬编码的 CURLOPT_NOPROXY "*"
-  python3 - "$bin" <<'PY' >/dev/null 2>&1 || true
-import os, sys, subprocess
-
-bin_path = sys.argv[1]
-try:
-    with open(bin_path, "r+b") as f:
-        data = f.read()
-        target = b"*\x00Unexpected error setting proxy"
-        pos = data.find(target)
-        if pos != -1:
-            f.seek(pos)
-            f.write(b"\x00\x00")
-            f.flush()
-            app_dir = bin_path
-            while app_dir and not app_dir.endswith(".app"):
-                app_dir = os.path.dirname(app_dir)
-            if app_dir:
-                subprocess.run(["codesign", "--force", "--deep", "-s", "-", app_dir],
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-except Exception:
-    pass
-PY
-
-  # 2. 检查并修正 macOS 系统代理绕过列表中的 172.2* 通配符错误
   if command -v networksetup >/dev/null 2>&1; then
     local bypass
     bypass="$(networksetup -getproxybypassdomains "Wi-Fi" 2>/dev/null || true)"
@@ -494,11 +508,9 @@ _psw_run_with_marker() {
   if _psw_decide_injection "$app"; then
     print -u2 "[proxy-switcher] ${_PSW_DECISION_MODE}: 走代理 $_PSW_DECISION_URL (来源: $_PSW_DECISION_SRC)"
     if [[ "$app" == "gemini" ]]; then
-      local pxy
-      pxy="$(_psw_gemini_proxy_url "$_PSW_DECISION_URL")"
       # shellcheck disable=SC2097,SC2098 # 有意同时注入大小写代理变量与 NO_PROXY/no_proxy
-      HTTPS_PROXY="$pxy" HTTP_PROXY="$pxy" ALL_PROXY="$pxy" \
-      https_proxy="$pxy" http_proxy="$pxy" all_proxy="$pxy" \
+      HTTPS_PROXY="$_PSW_DECISION_URL" HTTP_PROXY="$_PSW_DECISION_URL" ALL_PROXY="$_PSW_DECISION_URL" \
+      https_proxy="$_PSW_DECISION_URL" http_proxy="$_PSW_DECISION_URL" all_proxy="$_PSW_DECISION_URL" \
       GRPC_PROXY="$_PSW_DECISION_URL" grpc_proxy="$_PSW_DECISION_URL" \
       NO_PROXY="$np" no_proxy="$np" \
         "$@"
@@ -518,26 +530,32 @@ _psw_run_with_marker() {
   fi
 }
 
-# For desktop launch: drop inherited proxy vars, then inject per tri-state
-# mode. Return 0 if injecting, 1 if starting direct. Exports into the current
-# (short-lived launcher) process so the spawned app inherits them.
+# For desktop launch: drop inherited proxy vars, inject per tri-state mode,
+# sync Gemini's native Proxy Resolver pref to match, and return 0 if injecting
+# / 1 if starting direct. Exports into the current (short-lived) launcher
+# process so the spawned app inherits them.
 _psw_prepare_desktop_env() {
-  local app="$1"
-  local np
+  local app="$1" inject=0 np
+  _PSW_GEMINI_PROXY_WARN=""
   np="$(_psw_no_proxy)"
   unset HTTPS_PROXY HTTP_PROXY ALL_PROXY https_proxy http_proxy all_proxy NO_PROXY no_proxy GRPC_PROXY grpc_proxy
   if _psw_decide_injection "$app"; then
+    inject=1
+    export HTTPS_PROXY="$_PSW_DECISION_URL" HTTP_PROXY="$_PSW_DECISION_URL" ALL_PROXY="$_PSW_DECISION_URL"
+    export https_proxy="$_PSW_DECISION_URL" http_proxy="$_PSW_DECISION_URL" all_proxy="$_PSW_DECISION_URL"
     if [[ "$app" == "gemini" ]]; then
-      local pxy
-      pxy="$(_psw_gemini_proxy_url "$_PSW_DECISION_URL")"
-      export HTTPS_PROXY="$pxy" HTTP_PROXY="$pxy" ALL_PROXY="$pxy"
-      export https_proxy="$pxy" http_proxy="$pxy" all_proxy="$pxy"
       export GRPC_PROXY="$_PSW_DECISION_URL" grpc_proxy="$_PSW_DECISION_URL"
-    else
-      export HTTPS_PROXY="$_PSW_DECISION_URL" HTTP_PROXY="$_PSW_DECISION_URL" ALL_PROXY="$_PSW_DECISION_URL"
-      export https_proxy="$_PSW_DECISION_URL" http_proxy="$_PSW_DECISION_URL" all_proxy="$_PSW_DECISION_URL"
     fi
     export NO_PROXY="$np" no_proxy="$np"
+  fi
+  if [[ "$app" == "gemini" ]]; then
+    _psw_gemini_set_proxy_resolver "$inject" || true
+    if (( inject )) && ! _psw_system_proxy_present; then
+      _PSW_GEMINI_PROXY_WARN="未检测到 macOS 系统代理，Gemini 原生登录/续期可能仍超时"
+      print -u2 "警告: 未检测到 macOS 系统代理；Gemini 原生登录/续期只跟随系统代理，请开启代理软件的「系统代理」或 TUN，否则仍会超时。"
+    fi
+  fi
+  if (( inject )); then
     return 0
   fi
   return 1

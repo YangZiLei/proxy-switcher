@@ -6,6 +6,17 @@
   - 根因：Gemini for Windows 1.27+ 的原生 curl 层（`gemini_native.node`）在未初始化 Proxy Resolver 时硬编码 `CURLOPT_NOPROXY="*"`，无视 Windows 系统代理与 `HTTP(S)_PROXY` 环境变量，OAuth 换令牌/续期请求直连超时（日志 `Remapped curl code 28 to 86` / `Failed to refresh access token. Transport error: 86`），表现为必须开 TUN 才可用，且反复失败后账号被登出；
   - `launchers/launch.ps1` 启动 Gemini 前按标记写入/合并 `%LOCALAPPDATA%\Google\Gemini\Config\sys_preferences.json` 的 `EnableProxyResolver`（开=代理、关=直连，保留其他键，值未变不写盘），并提示系统代理未开启的情况；
   - Windows 注入的环境变量补齐小写 `https_proxy` / `http_proxy` / `all_proxy`，与 macOS 及 README 描述一致。
+- **macOS Gemini 原生 Proxy Resolver 对齐 Windows（替代二进制热补丁）**:
+  - 根因与 Windows 相同：Gemini 原生 curl 层在 Proxy Resolver 未初始化时强制 `CURLOPT_NOPROXY="*"`，无视注入的环境变量直连超时（`Remapped curl code 28 to 86` / `Failed to refresh access token. Transport error: 86`）；
+  - `macos/lib.zsh` 的 `_psw_prepare_desktop_env` 在启动 Gemini 前按当前模式合并写入 `~/Library/Application Support/com.google.GeminiMacOS/sys_preferences.json` 的 `EnableProxyResolver`（注入=`true`、直连/自动无代理=`false`；保留其他键、值未变不写盘、损坏 JSON 自动备份重建），原生层随后跟随 macOS 系统代理；未检测到系统代理时写入 `launch.log` 告警并带入通知；
+  - 移除对 `Gemini.app` 二进制的 NOPROXY 热补丁与 ad-hoc 重签名（保留官方签名，不受应用更新影响），移除 Gemini 专用 SOCKS5 改写及 `_psw_socks5_reachable` / `_psw_gemini_proxy_url` / `_psw_system_socks_proxy`；环境变量统一注入已解析的代理 URL（Gemini 仍额外注入 `GRPC_PROXY` / `grpc_proxy`）；
+  - `_psw_fix_gemini_bypass_if_needed` 保留 Wi-Fi 代理绕过列表 `172.2*` 误配置修正。
+- **macOS 代理探测提速**:
+  - 候选代理按 URL 去重（此前按 `url|source` 去重，同一地址来自系统代理与 config 候选时会重复探测）；`proxy.candidates` 不再需要硬编码本机端口；
+  - 候选生成（config URL / `scutil` 系统代理 / config 候选与端口 / 常见端口）与 HTTP CONNECT 探测合并为单次 `python3` 调用，系统代理是否存在检查改用纯 `scutil | awk`；
+  - 移除 Gemini 每次启动的 SOCKS5 握手探测（在 HTTP 端口上需等 0.6s 超时）与 337MB 二进制扫描；本机实测 Gemini 启动环境准备由 ~930ms 降至 ~90ms。
+- **macOS `install.sh --with-zshrc` 幂等修复**:
+  - 此前 grep 检查展开后的绝对路径，但写入的是 `$HOME/...` 字面量，重复运行会反复追加 `. "$HOME/.config/proxy-switcher/profile.zsh"`；现同时匹配字面量与绝对路径，重跑不再重复追加。
 - **Grok CLI (xAI Grok Build TUI) 支持**:
   - 新增 `grok-proxy` 命令行包装，按当前模式（自动探测 / 强制代理 / 强制直连）自动注入代理环境后拉起 xAI Grok；
   - 生成 `~/Applications/Grok 代理启动.app` 与 `Grok 代理启动.command` 双击启动器，直接拉起 Ghostty/终端运行 Grok；
@@ -23,11 +34,9 @@
   - 双重注入机制：同时写入 Bundle 内置 `AppIcon.icns` 与 Cocoa `NSWorkspace` 元数据，配合 LaunchServices 即刻生效。
 - **Gemini.app 官方桌面端支持与启动无限 Loading 修复**:
   - **无限 Loading 根因修复**：
-    1. Gemini 原生二进制内的 libcurl（`curl_api.cc`）在未显式传代理时硬编码了 `curl_easy_setopt(curl, CURLOPT_NOPROXY, "*")`，导致其 OAuth 访问令牌刷新（`https://www.googleapis.com/oauth2/token`）强制直连并在超时 3000ms 后报 `Remapped curl code 28 to 86`，致使客户端永驻加载转圈；通过热补丁置空该硬编码并重签名，彻底恢复其代理能力；
-    2. 检测并修正 macOS Wi-Fi 代理绕过列表中的 `172.2*` 误配置（该通配符会错误命中 Google 拥有的 `172.217.*` 节点段导致直连超时），并自动关闭 WPAD PAC 自动探测避免 CFNetwork `-1003` 故障；
-    3. 为 Gemini 智能提供 SOCKS5 本地 DNS 解析协议，将令牌握手耗时降至 ~0.4s，远低于 Gemini 内部 3s 超时门槛，同时注入 `GRPC_PROXY` 保障全协议链通畅；
-       **仅在端点确实应答 SOCKS5 时才用**（`_psw_socks5_reachable` 发 SOCKS5 握手探测）：先试已解析端点的同端口（Clash `mixed-port`），再试同主机的系统 SOCKS 端口（Clash HTTP 33210 / SOCKS 33211 分端口场景），都不行则退回原 HTTP 代理。此前无条件把 HTTP 端口改写成 `socks5://host:port`，在分端口代理上会把所有请求指向一个不会说 SOCKS5 的监听端口，子进程连接挂死、libcurl 超时（`Remapped curl code 28 to 86`）、`Failed to refresh access token`，表现为窗口打开后无限 Loading；
-    4. 启动器内置 `_psw_patch_gemini_if_needed` 具备自愈能力，即使 Gemini 版本更新亦可无感自动修复。
+    1. Gemini 原生二进制内的 libcurl（`curl_api.cc`）在 Proxy Resolver 未初始化时硬编码了 `curl_easy_setopt(curl, CURLOPT_NOPROXY, "*")`，导致其 OAuth 访问令牌刷新（`https://www.googleapis.com/oauth2/token`）强制直连并在超时 3000ms 后报 `Remapped curl code 28 to 86`，致使客户端永驻加载转圈；启动器启动 Gemini 前将 `~/Library/Application Support/com.google.GeminiMacOS/sys_preferences.json` 的 `EnableProxyResolver` 合并置为 `true`（直连时 `false`），原生层即跟随 macOS 系统代理，无需修改二进制或重签名；
+    2. 检测并修正 macOS Wi-Fi 代理绕过列表中的 `172.2*` 误配置（该通配符会错误命中 Google 拥有的 `172.217.*` 节点段导致直连超时），由 `_psw_fix_gemini_bypass_if_needed` 自动修正；
+    3. 环境变量统一注入已解析的代理 URL（`HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` 及小写形式，Gemini 额外注入 `GRPC_PROXY` / `grpc_proxy`），不再为 Gemini 改写 `socks5://`；未检测到系统代理时启动器会告警。
   - macOS 生成 `~/Applications/Gemini 代理启动.command` 启动器及 `profile.zsh` 中的 `gemini-proxy` 命令；
   - 主菜单 `switcher.sh` 增加 Gemini 状态显示、`[3]` 模式轮转（自动 / 强制代理 / 强制直连）与 `[4]` 桌面端快捷启动；
   - 启动器与库函数内置智能缺省标记名 `.gemini-proxy-on`，在旧版 `config.json` 下零配置平滑兼容；

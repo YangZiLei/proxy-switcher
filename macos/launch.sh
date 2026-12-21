@@ -284,7 +284,7 @@ worker_main() {
   kill_old_instance
 
   if [[ "$APP" == "gemini" ]]; then
-    _psw_patch_gemini_if_needed "$desktop"
+    _psw_fix_gemini_bypass_if_needed "$desktop"
   fi
 
   if _psw_prepare_desktop_env "$APP"; then
@@ -294,6 +294,7 @@ worker_main() {
   fi
   local proxy_txt="直连"
   [[ -n "$HTTPS_PROXY" ]] && proxy_txt="走代理 $HTTPS_PROXY"
+  [[ -n "$_PSW_GEMINI_PROXY_WARN" ]] && proxy_txt="$proxy_txt（$_PSW_GEMINI_PROXY_WARN）"
 
   if ! spawn_app; then
     print -u2 "错误：$BIN_NAME 启动失败或立即退出"
@@ -344,7 +345,7 @@ fi
 kill_old_instance
 
 if [[ "$APP" == "gemini" ]]; then
-  _psw_patch_gemini_if_needed "$desktop"
+  _psw_fix_gemini_bypass_if_needed "$desktop"
 fi
 
 if _psw_prepare_desktop_env "$APP"; then

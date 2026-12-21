@@ -155,7 +155,7 @@ write_command "Grok 代理启动" "\"$DST_DIR/open-menu.sh\" \"$DST_DIR/run-grok
 echo "==> 3/3 ${1:+挂载 zsh 函数}"
 if [[ "$1" == "--with-zshrc" ]]; then
   line=". \"\$HOME/.config/proxy-switcher/profile.zsh\""
-  if ! grep -qF "$HOME/.config/proxy-switcher/profile.zsh" "$HOME/.zshrc" 2>/dev/null; then
+  if ! grep -qF -e ". \"\$HOME/.config/proxy-switcher/profile.zsh\"" -e "$DST_DIR/profile.zsh" "$HOME/.zshrc" 2>/dev/null; then
     printf '\n# proxy-switcher: per-tool proxy injection (opencode-proxy / agy-proxy / gemini-proxy / grok-proxy)\n%s\n' "$line" >> "$HOME/.zshrc"
     echo "   ✓ 已追加到 ~/.zshrc（新开终端生效）"
   else

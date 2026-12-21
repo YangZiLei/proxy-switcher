@@ -43,7 +43,7 @@ pwsh -File scripts/install.ps1   # 若无 config.json 则从 example 生成（�
 
 - **opencode**：桌面端核心流量走内置 Node 服务（认 `HTTPS_PROXY` 环境变量）；终端 CLI 也是 Node 进程
 - **Antigravity (agy)**：桌面端是 Electron；真正访问 Google API 的是它 spawn 的 `language_server`（Go 进程，**认环境变量**）。Electron UI 只加载本地页面 `https://127.0.0.1:<port>`（端口动态）
-- **Gemini**：macOS 官方桌面端（原生客户端 + 后台守护进程）；网络请求经由注入的代理环境变量直接访问 Google 服务
+- **Gemini**：macOS 官方桌面端（原生客户端 + 后台守护进程）；原生网络层（OAuth 换令牌/续期）需要其 Proxy Resolver 已初始化（启动器自动写 `sys_preferences.json`），初始化后跟随 **macOS 系统代理**；其余进程继承注入的代理环境变量
 
 所以正确的控制面不是"代理软件怎么配"，而是**在启动每个工具时，按需注入环境变量**。
 
@@ -118,7 +118,12 @@ pwsh -File scripts/install.ps1   # 若无 config.json 则从 example 生成（�
 
    数字与旧版相同（奇数 opencode、偶数 Antigravity）。[1]–[4] 只切换标记。[5]/[6] **不改标记**，交给启动器：有标记则注入代理（含 `ALL_PROXY`），无标记则直连启动；若应用已在运行则先退出再拉起。[7]/[8] **会先开标记**再在本窗口跑 CLI，退出后恢复环境。
 
-   **Gemini 桌面端注意**：Windows 版 Gemini 1.27+ 的原生网络层（OAuth 换令牌/续期）默认无视代理环境变量与系统代理。启动器会在开启代理时自动向 `%LOCALAPPDATA%\Google\Gemini\Config\sys_preferences.json` 写入 `"EnableProxyResolver": true`（关闭代理时写回 `false`），原生层随后跟随 **Windows 系统代理**；请保持代理软件的「系统代理」开启即可，无需 TUN。未检测到系统代理时启动器会给出黄色提示。
+   **Gemini 桌面端注意（Windows / macOS）**：Gemini 1.27+（Windows）与 macOS 版的原生网络层（OAuth 换令牌/续期）在 Proxy Resolver 未初始化时默认无视代理环境变量与系统代理，直连会超时（`curl code 28 -> 86`），表现为窗口打开后一直 Loading 或反复要求重新登录。启动器会在开启代理时自动向以下文件写入/合并 `"EnableProxyResolver": true`（直连或自动模式未探测到代理时写回 `false`，保留其他键、值未变不写盘、损坏 JSON 自动备份重建）：
+
+   - Windows：`%LOCALAPPDATA%\Google\Gemini\Config\sys_preferences.json`
+   - macOS：`~/Library/Application Support/com.google.GeminiMacOS/sys_preferences.json`
+
+   原生层随后跟随**系统代理**；请保持代理软件的「系统代理」开启即可，无需 TUN。未检测到系统代理时启动器会给出提示（macOS 写入 `launch.log` 并带入通知）。
 
 3. **（推荐）把桌面端快捷方式指向启动器**：开始菜单 `OpenCode.lnk` / `Antigravity.lnk` → 目标改为 `launchers/xxx-launch.bat`（应用更新有时会重置快捷方式，需重新指向）
 4. **（可选）装 profile 函数**：把 `profile/profile-functions.ps1` dot-source 进 PowerShell profile，使用独立命令 `opencode-proxy` / `agy-proxy`，不覆盖你已有的 `opencode`/`agy`
@@ -171,6 +176,8 @@ cd macos
 | Antigravity CLI | 新终端 `agy-proxy ...`（自动模式下探测到代理才注入） |
 | opencode CLI | 新终端 `opencode-proxy ...` |
 | Gemini CLI / 启动 | 新终端 `gemini-proxy ...` |
+
+> Gemini macOS 桌面端也依赖**系统代理**：启动器会自动维护 `~/Library/Application Support/com.google.GeminiMacOS/sys_preferences.json` 的 `EnableProxyResolver`（详见上方「Gemini 桌面端注意」）。
 
 三种模式（菜单里切换，或直接增删 `$HOME` 下的标记文件）：
 
