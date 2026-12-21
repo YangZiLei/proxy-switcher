@@ -4,7 +4,10 @@
 # ============================================================
 
 $script:ProxySwitcherRoot = Split-Path -Parent $PSScriptRoot
-$script:ProxySwitcherEnvNames = @('HTTPS_PROXY', 'HTTP_PROXY', 'ALL_PROXY', 'NO_PROXY', 'no_proxy')
+$script:ProxySwitcherEnvNames = @(
+    'HTTPS_PROXY', 'HTTP_PROXY', 'ALL_PROXY', 'NO_PROXY', 'no_proxy',
+    'https_proxy', 'http_proxy', 'all_proxy'
+)
 
 function Get-ProxySwitcherConfigPath {
     Join-Path $script:ProxySwitcherRoot 'config.json'
@@ -240,9 +243,78 @@ function Get-ProxySwitcherEnvPairs {
         [pscustomobject]@{ Name = 'HTTPS_PROXY'; Value = $proxy }
         [pscustomobject]@{ Name = 'HTTP_PROXY';  Value = $proxy }
         [pscustomobject]@{ Name = 'ALL_PROXY';   Value = $proxy }
+        [pscustomobject]@{ Name = 'https_proxy'; Value = $proxy }
+        [pscustomobject]@{ Name = 'http_proxy';  Value = $proxy }
+        [pscustomobject]@{ Name = 'all_proxy';   Value = $proxy }
         [pscustomobject]@{ Name = 'NO_PROXY';    Value = $noProxy }
         [pscustomobject]@{ Name = 'no_proxy';    Value = $noProxy }
     )
+}
+
+# Gemini for Windows (v1.27+, native curl layer in gemini_native.node) only
+# honours the Windows system proxy when its Proxy Resolver is initialised.
+# Without it the curl worker forces CURLOPT_NOPROXY="*" and ignores both the
+# system proxy and HTTP(S)_PROXY env vars, so OAuth token exchange / refresh
+# times out on a direct connection (curl code 28 -> transport 86, "Failed to
+# refresh access token") and the app signs the user out; TUN mode masks the
+# bug at the network layer. The flag lives in this per-user file (read by
+# config_loader.cc; verified on 1.29.2):
+#   %LOCALAPPDATA%\Google\Gemini\Config\sys_preferences.json
+#   { "EnableProxyResolver": true }
+# Mirror the marker: inject -> true (native layer resolves the system proxy),
+# clear -> false (direct, same semantics as the previous NOPROXY="*" default).
+# Other keys in the file are preserved; the write is skipped when unchanged.
+function Set-ProxySwitcherGeminiProxyResolver {
+    param(
+        [Parameter(Mandatory = $true)]
+        [ValidateSet('inject', 'clear')]
+        [string]$Mode
+    )
+    $result = [pscustomobject]@{ Ok = $false; Changed = $false; Path = ''; Message = '' }
+    if ([string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
+        $result.Message = 'LOCALAPPDATA 为空，跳过 Gemini Proxy Resolver 配置'
+        return $result
+    }
+    $path = Join-Path $env:LOCALAPPDATA 'Google\Gemini\Config\sys_preferences.json'
+    $result.Path = $path
+    $enabled = ($Mode -eq 'inject')
+    $obj = $null
+    if (Test-Path -LiteralPath $path) {
+        $badFile = $false
+        try {
+            $obj = Get-Content -LiteralPath $path -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+            if ($null -eq $obj -or $obj -isnot [pscustomobject]) { $badFile = $true }
+        }
+        catch { $badFile = $true }
+        if ($badFile) {
+            $obj = $null
+            $backup = "$path.bak-$(Get-Date -Format 'yyyyMMdd-HHmmss')"
+            Copy-Item -LiteralPath $path -Destination $backup -Force -ErrorAction SilentlyContinue
+            $backupNote = if (Test-Path -LiteralPath $backup) { "已备份为 $backup 并重建" } else { '备份失败，已重建' }
+            $result.Message = "无法解析 $path，$backupNote"
+        }
+    }
+    if ($null -eq $obj) { $obj = [pscustomobject]@{} }
+    $prop = $obj.PSObject.Properties['EnableProxyResolver']
+    if ($prop -and ($prop.Value -is [bool]) -and ($prop.Value -eq $enabled)) {
+        $result.Ok = $true
+        return $result
+    }
+    try {
+        $dir = Split-Path -Parent $path
+        if (-not (Test-Path -LiteralPath $dir)) {
+            New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        }
+        $obj | Add-Member -NotePropertyName 'EnableProxyResolver' -NotePropertyValue $enabled -Force
+        $json = $obj | ConvertTo-Json -Depth 10
+        [System.IO.File]::WriteAllText($path, "$json`n", [System.Text.UTF8Encoding]::new($false))
+        $result.Ok = $true
+        $result.Changed = $true
+    }
+    catch {
+        $result.Message = "写入 $path 失败: $($_.Exception.Message)"
+    }
+    return $result
 }
 
 function Invoke-WithProxySwitcherEnv {

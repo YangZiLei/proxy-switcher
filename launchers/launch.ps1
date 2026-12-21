@@ -1,4 +1,4 @@
-# ============================================================
+﻿# ============================================================
 # proxy-switcher - unified launcher
 # Reads config.json + marker file, injects proxy env vars when
 # the marker exists, then launches the requested app.
@@ -114,10 +114,25 @@ switch ($Mode) {
         else {
             Write-Host "Marker off, launching direct (no proxy env)."
         }
+        if ($App -eq 'gemini') {
+            # Gemini's native curl layer ignores env proxies unless its Proxy
+            # Resolver is enabled; mirror the marker into sys_preferences.json.
+            $pref = Set-ProxySwitcherGeminiProxyResolver -Mode $injectMode
+            if (-not $pref.Ok) {
+                Write-Host "Gemini Proxy Resolver 配置失败: $($pref.Message)" -ForegroundColor Yellow
+            }
+            elseif ($pref.Changed) {
+                $prefState = if ($injectMode -eq 'inject') { '开启' } else { '关闭' }
+                Write-Host "Gemini 原生层 Proxy Resolver 已${prefState}: $($pref.Path)"
+            }
+            if ($injectMode -eq 'inject' -and [string]::IsNullOrWhiteSpace((Get-ProxySwitcherSystemProxy))) {
+                Write-Host "提示: 未检测到 Windows 系统代理；Gemini 原生登录/续期只跟随系统代理，请开启代理软件的「系统代理」或 TUN，否则仍会超时。" -ForegroundColor Yellow
+            }
+        }
         Invoke-WithProxySwitcherEnv -Mode $injectMode -Action {
-            param($Desktop)
-            Start-Process -FilePath $Desktop
-        } -ArgumentList $appCfg.desktop -ProxyUrl $effUrl
+            param($Desktop, $DesktopArgs)
+            if ($DesktopArgs -and @($DesktopArgs).Count -gt 0) { Start-Process -FilePath $Desktop -ArgumentList @($DesktopArgs) } else { Start-Process -FilePath $Desktop }
+        } -ArgumentList @($appCfg.desktop, @($appCfg.desktop_args | Where-Object { $_ })) -ProxyUrl $effUrl
     }
     'cli' {
         $cli = Resolve-ProxySwitcherCli -App $App

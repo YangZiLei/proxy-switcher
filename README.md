@@ -118,6 +118,8 @@ pwsh -File scripts/install.ps1   # 若无 config.json 则从 example 生成（�
 
    数字与旧版相同（奇数 opencode、偶数 Antigravity）。[1]–[4] 只切换标记。[5]/[6] **不改标记**，交给启动器：有标记则注入代理（含 `ALL_PROXY`），无标记则直连启动；若应用已在运行则先退出再拉起。[7]/[8] **会先开标记**再在本窗口跑 CLI，退出后恢复环境。
 
+   **Gemini 桌面端注意**：Windows 版 Gemini 1.27+ 的原生网络层（OAuth 换令牌/续期）默认无视代理环境变量与系统代理。启动器会在开启代理时自动向 `%LOCALAPPDATA%\Google\Gemini\Config\sys_preferences.json` 写入 `"EnableProxyResolver": true`（关闭代理时写回 `false`），原生层随后跟随 **Windows 系统代理**；请保持代理软件的「系统代理」开启即可，无需 TUN。未检测到系统代理时启动器会给出黄色提示。
+
 3. **（推荐）把桌面端快捷方式指向启动器**：开始菜单 `OpenCode.lnk` / `Antigravity.lnk` → 目标改为 `launchers/xxx-launch.bat`（应用更新有时会重置快捷方式，需重新指向）
 4. **（可选）装 profile 函数**：把 `profile/profile-functions.ps1` dot-source 进 PowerShell profile，使用独立命令 `opencode-proxy` / `agy-proxy`，不覆盖你已有的 `opencode`/`agy`
 

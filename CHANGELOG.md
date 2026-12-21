@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Windows Gemini 桌面端代理注入修复（Gemini 1.27+ 需启用 Proxy Resolver）**:
+  - 根因：Gemini for Windows 1.27+ 的原生 curl 层（`gemini_native.node`）在未初始化 Proxy Resolver 时硬编码 `CURLOPT_NOPROXY="*"`，无视 Windows 系统代理与 `HTTP(S)_PROXY` 环境变量，OAuth 换令牌/续期请求直连超时（日志 `Remapped curl code 28 to 86` / `Failed to refresh access token. Transport error: 86`），表现为必须开 TUN 才可用，且反复失败后账号被登出；
+  - `launchers/launch.ps1` 启动 Gemini 前按标记写入/合并 `%LOCALAPPDATA%\Google\Gemini\Config\sys_preferences.json` 的 `EnableProxyResolver`（开=代理、关=直连，保留其他键，值未变不写盘），并提示系统代理未开启的情况；
+  - Windows 注入的环境变量补齐小写 `https_proxy` / `http_proxy` / `all_proxy`，与 macOS 及 README 描述一致。
 - **Grok CLI (xAI Grok Build TUI) 支持**:
   - 新增 `grok-proxy` 命令行包装，按当前模式（自动探测 / 强制代理 / 强制直连）自动注入代理环境后拉起 xAI Grok；
   - 生成 `~/Applications/Grok 代理启动.app` 与 `Grok 代理启动.command` 双击启动器，直接拉起 Ghostty/终端运行 Grok；
